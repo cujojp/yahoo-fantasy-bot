@@ -33,7 +33,6 @@ import com.landonpatmore.yahoofantasybot.bot.utils.models.Configuration
 import com.landonpatmore.yahoofantasybot.bot.utils.models.YahooApiRequest
 import com.landonpatmore.yahoofantasybot.shared.database.Db
 import io.reactivex.rxjava3.core.Observable
-import java.util.concurrent.TimeUnit
 
 class Arbiter(
     private val dataRetriever: IDataRetriever,
@@ -47,7 +46,8 @@ class Arbiter(
     private val configurationBridge: ConfigurationBridge,
     private val messagingServices: List<IMessagingService>,
     private val database: Db,
-    private val openAIService: OpenAIService? = null
+    private val openAIService: OpenAIService? = null,
+    private val checkLoop: CheckLoop = CheckLoop()
 ) {
 
     private fun setup() {
@@ -64,37 +64,31 @@ class Arbiter(
     fun start() {
         setup()
 
-        Observable.interval(0, 15, TimeUnit.SECONDS)
-            .subscribe {
-                println("[Arbiter] Running transaction check cycle...")
-                val alerts = database.getAlerts()
-                println("[Arbiter] Loaded ${alerts.size} alerts from database:")
-                alerts.forEachIndexed { index, alert ->
-                    println("[Arbiter] Alert $index: type=${alert.type}, hour=${alert.hour}, minute=${alert.minute}, " +
-                            "startMonth=${alert.startMonth}, endMonth=${alert.endMonth}, dayOfWeek=${alert.dayOfWeek}, uuid=${alert.uuid}")
-                }
-                configurationBridge.consumer.accept(Configuration.Alerts(alerts))
-                try {
-                    println("[Arbiter] Fetching transactions from Yahoo API...")
-                    val event = dataRetriever.yahooApiRequest(YahooApiRequest.Transactions)
-                    println("[Arbiter] Received response from Yahoo API")
-                    
-                    val transactions = TransactionSelector.parse(event)
-                    if (transactions == null) {
-                        println("[Arbiter] Response is not a transactions document, skipping this cycle")
-                    } else {
-                        println("[Arbiter] Total transactions in response: ${transactions.size}")
-                        handleTransactions(transactions)
-                    }
-                    println("[Arbiter] Transaction check cycle completed")
-                } catch (e: Throwable) {
-                    // Throwable, not Exception. An Error such as OutOfMemoryError used to get
-                    // past this, and RxJava then ends the interval for good, so transaction
-                    // checks stopped while the process and scheduled alerts carried on.
-                    println("[Arbiter] ERROR during transaction check: $e")
-                    e.printStackTrace()
-                }
-            }
+        checkLoop.start(::runCheck)
+    }
+
+    private fun runCheck() {
+        println("[Arbiter] Running transaction check cycle...")
+        val alerts = database.getAlerts()
+        println("[Arbiter] Loaded ${alerts.size} alerts from database:")
+        alerts.forEachIndexed { index, alert ->
+            println("[Arbiter] Alert $index: type=${alert.type}, hour=${alert.hour}, minute=${alert.minute}, " +
+                    "startMonth=${alert.startMonth}, endMonth=${alert.endMonth}, dayOfWeek=${alert.dayOfWeek}, uuid=${alert.uuid}")
+        }
+        configurationBridge.consumer.accept(Configuration.Alerts(alerts))
+
+        println("[Arbiter] Fetching transactions from Yahoo API...")
+        val event = dataRetriever.yahooApiRequest(YahooApiRequest.Transactions)
+        println("[Arbiter] Received response from Yahoo API")
+
+        val transactions = TransactionSelector.parse(event)
+        if (transactions == null) {
+            println("[Arbiter] Response is not a transactions document, skipping this cycle")
+        } else {
+            println("[Arbiter] Total transactions in response: ${transactions.size}")
+            handleTransactions(transactions)
+        }
+        println("[Arbiter] Transaction check cycle completed")
     }
 
     private fun handleTransactions(transactions: List<YahooTransaction>) {
@@ -156,6 +150,8 @@ class Arbiter(
         // relay so the next batch still gets through.
         val transactions = transactionsBridge.eventStream
             .convertToTransactionMessage(openAIService)
+            // Posts are built and sent on the check's own thread, so a big batch can take minutes.
+            .doOnNext { checkLoop.recordProgress() }
             .doOnError { error ->
                 println("[Arbiter] ERROR in transaction stream, resubscribing: $error")
                 error.printStackTrace()
